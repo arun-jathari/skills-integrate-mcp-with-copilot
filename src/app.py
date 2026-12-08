@@ -5,11 +5,16 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
-from fastapi.staticfiles import StaticFiles
-from fastapi.responses import RedirectResponse
+import hashlib
+import hmac
+import json
 import os
 from pathlib import Path
+
+from fastapi import Depends, FastAPI, HTTPException
+from fastapi.responses import RedirectResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+from fastapi.staticfiles import StaticFiles
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -18,6 +23,10 @@ app = FastAPI(title="Mergington High School API",
 current_dir = Path(__file__).parent
 app.mount("/static", StaticFiles(directory=os.path.join(Path(__file__).parent,
           "static")), name="static")
+
+ADMIN_USERS_FILE = current_dir / "admin_users.json"
+ADMIN_PASSWORD_ITERATIONS = 600_000
+admin_basic = HTTPBasic(auto_error=False)
 
 # In-memory activity database
 activities = {
@@ -78,9 +87,108 @@ activities = {
 }
 
 
+def load_admin_users() -> dict[str, dict[str, str]]:
+    """Load and validate administrator password hashes."""
+    try:
+        config = json.loads(ADMIN_USERS_FILE.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        raise HTTPException(
+            status_code=503,
+            detail="Administrator accounts are not configured",
+        ) from None
+    except (OSError, json.JSONDecodeError) as error:
+        raise HTTPException(
+            status_code=500,
+            detail="Administrator account configuration cannot be read",
+        ) from error
+
+    users = config.get("users") if isinstance(config, dict) else None
+    if not isinstance(users, list):
+        raise HTTPException(
+            status_code=500,
+            detail="Administrator account configuration is invalid",
+        )
+
+    admin_users: dict[str, dict[str, str]] = {}
+    for user in users:
+        if not isinstance(user, dict):
+            raise HTTPException(
+                status_code=500,
+                detail="Administrator account configuration is invalid",
+            )
+        username = user.get("username")
+        salt = user.get("salt")
+        password_hash = user.get("password_hash")
+        if not all(isinstance(value, str) and value for value in (
+            username, salt, password_hash
+        )) or username in admin_users:
+            raise HTTPException(
+                status_code=500,
+                detail="Administrator account configuration is invalid",
+            )
+        try:
+            bytes.fromhex(salt)
+            bytes.fromhex(password_hash)
+        except ValueError as error:
+            raise HTTPException(
+                status_code=500,
+                detail="Administrator account configuration is invalid",
+            ) from error
+        admin_users[username] = {"salt": salt, "password_hash": password_hash}
+
+    return admin_users
+
+
+def authenticate_admin(
+    credentials: HTTPBasicCredentials | None,
+) -> str:
+    """Return the administrator username after verifying Basic credentials."""
+    if credentials is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
+    user = load_admin_users().get(credentials.username)
+    if user is None:
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+
+    expected_hash = bytes.fromhex(user["password_hash"])
+    provided_hash = hashlib.pbkdf2_hmac(
+        "sha256",
+        credentials.password.encode("utf-8"),
+        bytes.fromhex(user["salt"]),
+        ADMIN_PASSWORD_ITERATIONS,
+    )
+    if not hmac.compare_digest(provided_hash, expected_hash):
+        raise HTTPException(
+            status_code=401,
+            detail="Invalid username or password",
+            headers={"WWW-Authenticate": "Basic"},
+        )
+    return credentials.username
+
+
+def require_admin(
+    credentials: HTTPBasicCredentials | None = Depends(admin_basic),
+) -> str:
+    return authenticate_admin(credentials)
+
+
 @app.get("/")
 def root():
     return RedirectResponse(url="/static/index.html")
+
+
+@app.post("/auth/login")
+def login(username: str = Depends(require_admin)):
+    """Verify administrator credentials for the current browser session."""
+    return {"username": username}
 
 
 @app.get("/activities")
@@ -89,7 +197,11 @@ def get_activities():
 
 
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    _: str = Depends(require_admin),
+):
     """Sign up a student for an activity"""
     # Validate activity exists
     if activity_name not in activities:
@@ -111,7 +223,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    _: str = Depends(require_admin),
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
